@@ -2,7 +2,7 @@
 # The hub and this script leave each other small files in the executor's workspace folder. Nothing goes over the network.
 param([string]$Mode = 'serve')
 $ErrorActionPreference = 'Stop'
-$Version = '1.2.0'
+$Version = '1.3.0'
 $Utf8 = New-Object Text.UTF8Encoding $false
 $Self = $MyInvocation.MyCommand.Path
 $Base = Split-Path -Parent $Self
@@ -1143,6 +1143,76 @@ function Step-AntigravityTurn($turn) {
     if ($turn.State -ne 'working') { Save-Own $turn }
 }
 
+# ---- How much of the person's own plan is used, as each app reports it itself
+# Asking takes some seconds, so it runs beside everything else and the hub gets the answer when it is there.
+$script:Jobs = New-Object Collections.Generic.List[object]
+$script:UsageKept = @{}
+function Start-Usage($app, $ticket, $box) {
+    $kept = $script:UsageKept[$app]
+    if ($kept -and ([DateTime]::UtcNow - $kept.At).TotalSeconds -lt 40) { return $kept.Data }
+    if ($app -eq 'codex') {
+        $said = Get-Field (Ask-Codex 'account/rateLimits/read' @{}) 'rateLimits'
+        $limits = @(foreach ($name in 'primary', 'secondary') {
+            $one = Get-Field $said $name; if (-not $one) { continue }
+            $minutes = [int](Get-Field $one 'windowDurationMins')
+            @{ name = $(if ($minutes -ge 40000) { 'This month' } elseif ($minutes -ge 10000) { 'This week' } elseif ($minutes -ge 1400) { 'Today' } else { "$([Math]::Round($minutes / 60)) hours" }); used = [double](Get-Field $one 'usedPercent'); resets = [long](Get-Field $one 'resetsAt') }
+        })
+        return Save-Usage $app @{ limits = $limits; plan = [string](Get-Field $said 'planType') }
+    }
+    foreach ($job in $script:Jobs) { if ($job.App -eq $app) { $job.Tickets += , @($ticket, $box); return $null } }
+    $program, $given = switch ($app) { 'claude' { $script:Claude, @('-p', '/usage', '--output-format', 'json') } 'grok' { $script:Grok, @('usage', '--json') } 'antigravity' { $script:Antigravity, @('usage', '--json') } }
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $program; $start.WorkingDirectory = $ChatHome; $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+    $start.Arguments = $given -join ' '
+    $start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = $Utf8
+    foreach ($name in 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_SANDBOX', 'CODEX_THREAD_ID') { if ($start.EnvironmentVariables.ContainsKey($name)) { $start.EnvironmentVariables.Remove($name) } }
+    $process = [Diagnostics.Process]::Start($start)
+    $process.StandardInput.Close()
+    $script:Jobs.Add(@{ App = $app; Process = $process; Out = $process.StandardOutput.ReadToEndAsync(); Err = $process.StandardError.ReadToEndAsync(); Began = [DateTime]::UtcNow; Tickets = @(, @($ticket, $box)) })
+    return $null
+}
+function Save-Usage($app, $data) { $data.at = Now-Unix; $script:UsageKept[$app] = @{ At = [DateTime]::UtcNow; Data = $data }; return $data }
+function To-Unix($text) { $when = [DateTimeOffset]::MinValue; if ($text -and [DateTimeOffset]::TryParse([string]$text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$when)) { return $when.ToUnixTimeSeconds() }; return 0 }
+function Read-Usage($app, $text) {
+    # Grok says what it waits for before its answer.
+    $from = $text.IndexOf('{'); if ($from -lt 0) { throw 'It gave no report about its usage.' }
+    $said = From-Json $text.Substring($from)
+    if ($app -eq 'grok') {
+        if ((Get-Field $said 'status') -ne 'ok') { throw 'Grok gave no report about its usage.' }
+        $period = [string](Get-Field $said 'period')
+        return @{ limits = @(@{ name = $(switch ($period) { 'weekly' { 'This week' } 'monthly' { 'This month' } 'daily' { 'Today' } default { 'Your plan' } }); used = [double](Get-Field $said 'usedPercent'); resets = (To-Unix (Get-Field $said 'resetsAt')) }); plan = [string](Get-Field $said 'plan') }
+    }
+    if ($app -eq 'antigravity') {
+        $limits = @(foreach ($group in @(Get-List $said 'command' 'data' 'groups')) { foreach ($one in @(Get-List $group 'buckets')) {
+            $left = Get-Field $one 'remaining_fraction'; if ($null -eq $left) { continue }
+            @{ name = $(switch ([string](Get-Field $one 'window')) { 'weekly' { 'This week' } '5h' { '5 hours' } default { [string](Get-Field $one 'window') } }); group = ([string](Get-Field $group 'name')) -replace ' models?$', ''; used = [Math]::Round((1 - [double]$left) * 100, 2); resets = (To-Unix (Get-Field $one 'reset_time')) }
+        } })
+        return @{ limits = $limits; plan = '' }
+    }
+    # Claude Code answers in words: "Current session: 12% used · resets Jan 5 at 3pm".
+    $words = [string](Get-Field $said 'result')
+    if ((Get-Field $said 'is_error') -eq $true) { throw $words }
+    $limits = @(foreach ($match in [regex]::Matches($words, '(?im)^\W*(current [^:\n]+?|usage credits[^:\n]*)\s*:\s*(\d+(?:\.\d+)?)%\s*used(?:[^\n]*?resets?\s+([^\n]+))?')) {
+        $name = $match.Groups[1].Value
+        @{ name = $(if ($name -match 'session') { '5 hours' } elseif ($name -match 'week \(all') { 'This week' } elseif ($name -match 'week \((.+)\)') { "This week, $($Matches[1])" } else { $name }); used = [double]::Parse($match.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture); resets = 0; when = (One-Line $match.Groups[3].Value 60) }
+    })
+    if (-not $limits.Count) { throw "Claude Code gave no plan limits. $(One-Line ($words -replace '[*#`]', '') 140)" }
+    return @{ limits = $limits; plan = '' }
+}
+function Step-Usage {
+    foreach ($job in $script:Jobs.ToArray()) {
+        if (-not $job.Out.IsCompleted) {
+            if (([DateTime]::UtcNow - $job.Began).TotalSeconds -lt 35) { continue }
+            try { $job.Process.Kill() } catch { }
+        }
+        $null = $script:Jobs.Remove($job)
+        $script:Need = $null
+        try { $reply = (Save-Usage $job.App (Read-Usage $job.App ([string]$job.Out.Result))).Clone(); $reply.ok = $true } catch { $reply = @{ ok = $false; wrong = (One-Line "$($_.Exception.Message)" 300) } }
+        foreach ($to in $job.Tickets) { try { Write-Whole (Join-Path $to[1] "chat\out\$($to[0]).json") ((To-Json $reply) + "`n" + $Done) } catch { } }
+    }
+}
+
 # ---- Answers for the hub
 function Write-Turn($turn) {
     $turn.Dirty = $false
@@ -1183,6 +1253,7 @@ function Answer-Chat($ask, $box, $ticket) {
         if (-not @($apps | Where-Object { $_.id -eq $app }).Count) { Stop-Need 'install' "$(switch ($app) { 'claude' { 'Claude Code' } 'grok' { 'The Grok program' } 'antigravity' { "Antigravity's command line" } default { $words } }) is not on this PC yet. It is separate from the app." }
     }
     if ($op -eq 'models') { return (& "Models-$words") }
+    if ($op -eq 'usage') { return (Start-Usage $app $ticket $box) }
     # The first question named Codex and Claude Code, so the others have one of their own.
     $yes = Join-Path $Base "chat-allowed-$app.txt"
     if ($app -notin 'codex', 'claude' -and -not [IO.File]::Exists($yes)) {
@@ -1264,11 +1335,14 @@ function Chat {
                     $script:Need = $null
                     try {
                         $reply = Answer-Chat (From-Json $text.TrimEnd().Substring(0, $text.TrimEnd().Length - $Done.Length)) $box $ticket
-                        $reply.ok = $true
+                        # Nothing yet: the answer is written when it is there.
+                        if ($null -eq $reply) { continue }
+                        $reply = $reply.Clone(); $reply.ok = $true
                     } catch { $reply = @{ ok = $false; wrong = (One-Line $_.Exception.Message 300); need = $script:Need } }
                     try { Write-Whole (Join-Path $box "chat\out\$ticket.json") ((To-Json $reply) + "`n" + $Done) } catch { }
                 }
             }
+            if ($script:Jobs.Count) { Step-Usage; $last = [DateTime]::UtcNow }
             foreach ($turn in $script:Turns.ToArray()) {
                 if ($turn.State -eq 'working') {
                     try { if ($turn.App -eq 'codex') { Step-CodexTurn $turn } elseif ($turn.App -eq 'grok') { Step-GrokTurn $turn } elseif ($turn.App -eq 'antigravity') { Step-AntigravityTurn $turn } else { Step-ClaudeTurn $turn } } catch { $turn.Wrong = "$($_.Exception.Message)"; $turn.State = 'failed' }

@@ -42,6 +42,10 @@ Then tell them: in the hub's chat, press the model button beside Send, pick Grok
 
 Messages from the hub are limited to reading and to the hub's own tools. They cannot run commands or change files.
 
+## A key for OpenRouter, DeepSeek and others
+
+The hub's chat can also use the person's own account at OpenRouter, DeepSeek, OpenAI, Claude, Gemini, Groq and other providers. When they want that, call `setup_ai_provider` on `gen1`. A window opens in the hub where they give permission and paste the key. The hub checks it, picks a model and tests it, and you get the result. Never ask for the key, never read it from a file and never pass one along.
+
 ## Then
 
 1. Reload your MCP servers. Most apps have to be restarted for that, so tell the person if yours does.
