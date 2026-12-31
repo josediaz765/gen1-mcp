@@ -2,7 +2,7 @@
 # The hub and this script leave each other small files in the executor's workspace folder. Nothing goes over the network.
 param([string]$Mode = 'serve')
 $ErrorActionPreference = 'Stop'
-$Version = '1.3.1'
+$Version = '1.3.2'
 $Utf8 = New-Object Text.UTF8Encoding $false
 $Self = $MyInvocation.MyCommand.Path
 $Base = Split-Path -Parent $Self
@@ -1191,6 +1191,13 @@ function Step-GrokTurn($turn) {
             $turn.Dirty = $true
         } elseif (-not $what -and $id -eq 3) {
             $used = Dig $said 'result' '_meta' 'totalTokens'; if ($used) { $turn.Ctx = @{ used = [long]$used; limit = 256000 } }
+            if ([string](Dig $said 'result' 'stopReason') -eq 'cancelled' -and $turn.Refused -and $turn.Again -lt 3) {
+                # A "no" ends its whole answer. It is told what it cannot have here, and goes on.
+                $turn.Again++; if ($turn.Answer.Trim()) { $turn.Steps += One-Line $turn.Answer 160; $turn.Answer = '' }; $turn.Dirty = $true
+                Send-Grok $turn @{ id = 3; method = 'session/prompt'; params = @{ sessionId = $turn.Chat; prompt = @(@{ type = 'text'; text = "(From the hub, not from the person: this is not available here: $($turn.Refused). Only the gen1 tools, reading and making pictures are. Do not look for a way around it, answer the person's last message without it.)" }) } }
+                $turn.Refused = ''
+                continue
+            }
             if ([string](Dig $said 'result' 'stopReason') -eq 'cancelled' -and $turn.Refused) { $turn.Answer = ($turn.Answer.Trim() + "`n`nI stopped there. From the hub Grok may only use the hub's own tools and make pictures, not: $($turn.Refused).").Trim() }
             $turn.State = 'done'
         } elseif ($what -eq 'session/request_permission') {
@@ -1482,7 +1489,7 @@ function Answer-Chat($ask, $box, $ticket) {
             $full = [IO.Path]::GetFullPath((Join-Path $root ([string]$path)))
             if ($full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -and $full -match '\.(png|jpe?g)$' -and [IO.File]::Exists($full) -and (Get-Item $full).Length -lt 8MB -and $pics.Count -lt 4) { $pics += $full }
         }
-        $turn = @{ Ticket = $ticket; App = $app; Chat = $chat; Text = (Cut $text 12000); Pics = $pics; Box = $box; State = 'working'; Title = ''; Model = ''; Answer = ''; Part = ''; Steps = @(); Places = @{}; Seen = -1; Made = @(); Draws = @(); Paths = @(); LookAt = $null; Tidy = $false; Parts = $null; Asked = $false; Refused = ''; Note = ''; Wrong = ''; Dirty = $true; Queued = $false; Compact = ($op -eq 'compact'); Want = $want; Effort = $effort; Ctx = $null; Plan = $null; Looked = [DateTime]::MinValue; Wrote = [DateTime]::MinValue; Began = [DateTime]::UtcNow }
+        $turn = @{ Ticket = $ticket; App = $app; Chat = $chat; Text = (Cut $text 12000); Pics = $pics; Box = $box; State = 'working'; Title = ''; Model = ''; Answer = ''; Part = ''; Steps = @(); Places = @{}; Seen = -1; Made = @(); Draws = @(); Paths = @(); LookAt = $null; Tidy = $false; Parts = $null; Asked = $false; Refused = ''; Again = 0; Note = ''; Wrong = ''; Dirty = $true; Queued = $false; Compact = ($op -eq 'compact'); Want = $want; Effort = $effort; Ctx = $null; Plan = $null; Looked = [DateTime]::MinValue; Wrote = [DateTime]::MinValue; Began = [DateTime]::UtcNow }
         & "Start-${words}Turn" $turn
         $script:Turns.Add($turn)
         Write-Turn $turn
