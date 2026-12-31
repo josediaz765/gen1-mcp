@@ -1,0 +1,7 @@
+panel.json
+helper.lock
+gen1-tools.json
+chat-allowed.txt
+chats/
+venv/
+__pycache__/
