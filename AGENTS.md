@@ -40,7 +40,7 @@ It is done when it prints `ready` for each. If it says that a window opened, tel
 
 Then tell them: in the hub's chat, press the model button beside Send, pick Grok or Antigravity and choose a model. The first time, a small window on the desktop asks if the hub may use those chats.
 
-Messages from the hub are limited to reading and to the hub's own tools. They cannot run commands or change files.
+Messages from the hub are limited to reading and to the hub's own tools. They cannot run commands or change files. Antigravity, Codex and Grok can also make pictures there.
 
 ## A key for OpenRouter, DeepSeek and others
 
@@ -55,6 +55,7 @@ The hub's chat can also use the person's own account at OpenRouter, DeepSeek, Op
 
 - **No hub is running**: the person has to be in a Roblox game with the Gen1 hub loaded. The install itself is fine.
 - **Windows or another antivirus blocks a step**: stop and tell the person what it said. Do not switch protection off or work around it.
+- **A Claude model says "Update Claude Code"**: the newest versions need a newer Claude Code. Ask the person before you run `claude update`.
 - **A tool is refused**: the person decides in the hub, under AI settings, Connect, which tools you may use. Do not look for a way around it.
 - **Grok's sign-in page says "Sign-in failed"**: that comes from Cursor's website. The person signs in at cursor.com in the same browser first, then runs `grok login` again.
 - **Grok or Antigravity stays "not signed in"**: run `grok login` or `agy login` in a normal PowerShell window, where the person can finish it in their browser.

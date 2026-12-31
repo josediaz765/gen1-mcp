@@ -2,7 +2,7 @@
 # The hub and this script leave each other small files in the executor's workspace folder. Nothing goes over the network.
 param([string]$Mode = 'serve')
 $ErrorActionPreference = 'Stop'
-$Version = '1.3.0'
+$Version = '1.3.1'
 $Utf8 = New-Object Text.UTF8Encoding $false
 $Self = $MyInvocation.MyCommand.Path
 $Base = Split-Path -Parent $Self
@@ -400,7 +400,7 @@ function Save-Picture($source, $box) {
         if ($source -notmatch '^data:') {
             $source = $source -replace '^file:///', ''
             if (-not [IO.Path]::IsPathRooted($source) -or $source.StartsWith('\\') -or -not [IO.File]::Exists($source)) { return }
-            if ($source -notmatch '\.(png|jpe?g|gif|bmp)$') { return }
+            if ($source -notmatch '\.(png|jpe?g|webp|gif|bmp)$') { return }
             $seed = $source + [IO.File]::GetLastWriteTimeUtc($source).Ticks
         }
         $hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))[0..9] | ForEach-Object { $_.ToString('x2') })
@@ -408,7 +408,15 @@ function Save-Picture($source, $box) {
         $bytes = if ($source -match '^data:') { [Convert]::FromBase64String($source.Substring($source.IndexOf(',') + 1)) } else { [IO.File]::ReadAllBytes($source) }
         Add-Type -AssemblyName System.Drawing
         $memory = New-Object IO.MemoryStream(, $bytes)
-        $image = [Drawing.Image]::FromStream($memory)
+        try { $image = [Drawing.Image]::FromStream($memory) } catch {
+            # WebP and others: Windows itself can read them.
+            Add-Type -AssemblyName PresentationCore, WindowsBase
+            $memory.Position = 0
+            $frame = [Windows.Media.Imaging.BitmapFrame]::Create($memory, 'None', 'OnLoad')
+            $coder = New-Object Windows.Media.Imaging.PngBitmapEncoder; $coder.Frames.Add($frame)
+            $memory = New-Object IO.MemoryStream; $coder.Save($memory); $memory.Position = 0
+            $image = [Drawing.Image]::FromStream($memory)
+        }
         $scale = [Math]::Min(1.0, 960 / [Math]::Max($image.Width, $image.Height))
         $wide = [Math]::Max(1, [int]($image.Width * $scale)); $high = [Math]::Max(1, [int]($image.Height * $scale))
         $small = New-Object Drawing.Bitmap $wide, $high
@@ -421,6 +429,75 @@ function Save-Picture($source, $box) {
         $paint.Dispose(); $small.Dispose(); $image.Dispose(); $memory.Dispose()
         return "XLQPGen1Gui/Mcp/chat/pics/$name"
     } catch { return }
+}
+
+# ---- Pictures an AI makes
+# Only what the app itself just made is shown: files in its own folders, nothing else on this PC.
+$PictureHomes = @("$env:USERPROFILE\.gemini\antigravity-cli\brain", "$env:USERPROFILE\.grok", "$env:USERPROFILE\.codex\generated_images", $ChatHome)
+$PictureLink = '!?\[[^\]\r\n]*\]\(\s*<?((?:file:/*)?[A-Za-z]:[\\/][^)\r\n<>]+?\.(?:png|jpe?g|webp|gif|bmp))>?\s*\)|`((?:file:/*)?[A-Za-z]:[\\/][^`\r\n]+?\.(?:png|jpe?g|webp|gif|bmp))`|(?<![\w(])((?:file:/*)?[A-Za-z]:[\\/][^\s`<>"|()]+?\.(?:png|jpe?g|webp|gif|bmp))(?![\w])'
+function Get-MadePath($link) {
+    try {
+        $path = [string]$link
+        if ($path -match '^file:') { $path = [Uri]::UnescapeDataString(($path -replace '^file:/*', '')) }
+        $path = [IO.Path]::GetFullPath($path.Replace('/', '\'))
+        foreach ($one in $PictureHomes) { if ($path.StartsWith($one + '\', [StringComparison]::OrdinalIgnoreCase) -and [IO.File]::Exists($path)) { return $path } }
+    } catch { }
+}
+# Takes the links to made pictures out of an answer. Roblox cannot open them, and the pictures are shown instead.
+function Split-Pictures($text) {
+    $paths = New-Object Collections.Generic.List[string]
+    $lines = foreach ($line in ([string]$text).Split("`n")) {
+        $left = [regex]::Replace($line, $PictureLink, [Text.RegularExpressions.MatchEvaluator] {
+            param($match)
+            $path = Get-MadePath ($match.Groups[1].Value + $match.Groups[2].Value + $match.Groups[3].Value)
+            if (-not $path) { return $match.Value }
+            if (-not $paths.Contains($path)) { $paths.Add($path) }
+            return ''
+        })
+        if ($left -ne $line) { if ($left -match '^\W*(?:(?:it|the|your|this)\W+)?(?:(?:image|picture|file|path|result|photo)s?\W*)?(?:(?:is|was|has been)\W+)?(?:(?:saved|stored|written|located|generated|created|available)\W*)?(?:it\W+)?(?:to|at|as|in|under|here)?\W*$') { continue }; $left = ($left -replace '\s*(?:saved |stored )?(?:to|at|as|in|here|:)\s*([.:]?)\s*$', '$1').TrimEnd() }
+        $left
+    }
+    return @{ Text = (($lines -join "`n") -replace '\n{3,}', "`n`n").Trim(); Paths = $paths.ToArray() }
+}
+function Add-Made($turn, $source) {
+    # Gives the picture's place in the hub's folder. The same one is only added once.
+    $made = Save-Picture ([string]$source) $turn.Box
+    if (-not $made) { return }
+    if (-not (@($turn.Made) -contains $made)) { $turn.Made = @($turn.Made) + $made }
+    if ([string]$source -notmatch '^data:' -and -not (@($turn.Paths) -contains [string]$source)) { $turn.Paths = @($turn.Paths) + [string]$source }
+    $turn.Dirty = $true
+    return $made
+}
+# A picture is being made: the hub shows that until it is there.
+function Start-Draw($turn, $id) {
+    foreach ($draw in $turn.Draws) { if ($draw.Id -eq $id) { return } }
+    $turn.Draws = @($turn.Draws) + @{ Id = $id; Began = [DateTime]::UtcNow; Pic = ''; Bad = $false }
+    $turn.Dirty = $true
+}
+function Stop-Draw($turn, $id, $source) {
+    $open = @($turn.Draws | Where-Object { -not $_.Pic -and -not $_.Bad -and (-not $id -or $_.Id -eq $id) }) | Select-Object -First 1
+    $made = if ($source) { Add-Made $turn $source }
+    if ($open) { if ($made) { $open.Pic = $made } elseif (-not $source) { $open.Bad = $true } }
+    $turn.Dirty = $true
+}
+# Antigravity does not say when its picture is done. The file in the chat's own folder does.
+function Watch-Pictures($turn, $folder) {
+    if (-not @($turn.Draws | Where-Object { -not $_.Pic -and -not $_.Bad }).Count) { return }
+    if ($turn.LookAt -and ([DateTime]::UtcNow - $turn.LookAt).TotalMilliseconds -lt 300) { return }
+    $turn.LookAt = [DateTime]::UtcNow
+    foreach ($file in (Get-ChildItem $folder -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(png|jpe?g|webp|gif|bmp)$' -and $_.LastWriteTimeUtc -ge $turn.Draws[0].Began.AddSeconds(-2) } | Sort-Object LastWriteTimeUtc)) {
+        if ($turn.Paths -contains $file.FullName) { continue }
+        # A file that is still being written cannot be opened alone.
+        try { $test = [IO.File]::Open($file.FullName, 'Open', 'Read', 'None'); $long = $test.Length; $test.Dispose() } catch { continue }
+        if ($long -gt 500) { Stop-Draw $turn $null $file.FullName }
+    }
+}
+function Finish-Pictures($turn) {
+    $split = Split-Pictures $turn.Answer
+    foreach ($path in $split.Paths) { if (-not (@($turn.Paths) -contains $path)) { Stop-Draw $turn $null $path } }
+    # "Generating the image..." has nothing to say any more once it is there.
+    $turn.Answer = if (@($turn.Made).Count) { ($split.Text -replace '(?m)^(?:Generating|Creating|Making|Drawing)\b[^\n]{0,160}(?:\.\.\.|\u2026|ready\.?|now\.?)\s*(?:\n|\z)', '').Trim() } else { $split.Text }
+    foreach ($draw in $turn.Draws) { if (-not $draw.Pic) { $draw.Bad = $true } }
 }
 
 # ---- Codex
@@ -603,21 +680,74 @@ function Models-Codex {
     $script:CodexModels = @{ models = $rows }; $script:CodexModelsAt = [DateTime]::UtcNow
     return $script:CodexModels
 }
+# Every version by its own name, newest first. "needs" is the first Claude Code that may use it, as Anthropic lists it.
+$ClaudeAll = 'low', 'medium', 'high', 'xhigh', 'max'
+$ClaudeOlder = 'low', 'medium', 'high', 'max'
+$ClaudeKnown = @(
+    @{ id = 'claude-opus-5-6'; needs = '2.1.354'; about = 'Newest, for long and hard work'; default = 'medium'; levels = $ClaudeAll },
+    @{ id = 'claude-opus-5-5'; needs = '2.1.280'; about = 'Complex work and coding'; default = 'medium'; levels = $ClaudeAll },
+    @{ id = 'claude-opus-5'; needs = '2.1.219'; about = 'Complex work and coding'; default = 'high'; levels = $ClaudeAll },
+    @{ id = 'claude-opus-4-8'; needs = '2.1.154'; about = 'Older'; default = 'high'; levels = $ClaudeAll },
+    @{ id = 'claude-opus-4-7'; needs = '2.1.111'; about = 'Older'; default = 'xhigh'; levels = $ClaudeAll },
+    @{ id = 'claude-opus-4-6'; about = 'Older'; default = 'high'; levels = $ClaudeOlder },
+    @{ id = 'claude-sonnet-5-6'; needs = '2.1.354'; about = 'Newest, fast and smart'; default = 'medium'; levels = $ClaudeAll },
+    @{ id = 'claude-sonnet-5-5'; needs = '2.1.284'; about = 'Fast and smart'; default = 'medium'; levels = $ClaudeAll },
+    @{ id = 'claude-sonnet-5'; needs = '2.1.197'; about = 'Fast and smart'; default = 'high'; levels = $ClaudeAll },
+    @{ id = 'claude-sonnet-4-6'; about = 'Older'; default = 'high'; levels = $ClaudeOlder },
+    @{ id = 'claude-haiku-5-5'; needs = '2.1.293'; about = 'Newest, the quickest'; default = 'medium'; levels = $ClaudeAll },
+    @{ id = 'claude-haiku-4-5'; about = 'Quick answers'; levels = @() },
+    @{ id = 'claude-fable-5-2'; needs = '2.1.321'; about = 'Most capable, may need credits'; default = 'medium'; levels = $ClaudeAll },
+    @{ id = 'claude-fable-5-1'; needs = '2.1.257'; about = 'May need credits'; default = 'high'; levels = $ClaudeAll },
+    @{ id = 'claude-fable-5'; about = 'May need credits'; default = 'high'; levels = $ClaudeAll })
+function Name-ClaudeModel($id) {
+    $words = $id -replace '^claude-', '' -replace '-\d{8}$', '' -replace '-(\d+)-(\d+)$', ' $1.$2' -replace '-', ' '
+    return 'Claude ' + $words.Substring(0, 1).ToUpper() + $words.Substring(1)
+}
+function Ask-ClaudeModels {
+    # A Claude Code newer than this list may know newer models. It says so without a message being sent.
+    $pipe = $null; $rows = @()
+    try {
+        $pipe = Open-Program $script:Claude @('-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config') $ChatHome
+        $pipe.In.WriteLine((To-Json @{ type = 'control_request'; request_id = 'models'; request = @{ subtype = 'initialize' } }))
+        $stop = [DateTime]::UtcNow.AddSeconds(12); $said = $null
+        while (-not $said -and [DateTime]::UtcNow -lt $stop -and -not $pipe.Ended) {
+            Read-Lines $pipe
+            while ($pipe.Events.Count) { $line = $pipe.Events.Dequeue(); if ((Get-Field $line 'type') -eq 'control_response') { $said = $line } }
+            if (-not $said) { Start-Sleep -Milliseconds 40 }
+        }
+        foreach ($model in @(Get-List $said 'response' 'response' 'models')) {
+            $id = ([string](Get-Field $model 'resolvedModel')) -replace '\[.*\]$', '' -replace '-\d{8}$', ''
+            if ($id -notmatch '^claude-[a-z]+-\d' -or ($rows | Where-Object { $_.id -eq $id })) { continue }
+            $rows += @{ id = $id; about = 'New'; levels = @(Get-List $model 'supportedEffortLevels') }
+        }
+    } catch { } finally { if ($pipe) { try { $pipe.Process.Kill() } catch { } } }
+    return $rows
+}
 function Models-Claude {
-    # The command line has no list to ask for. These names always mean the newest model of their kind.
-    $levels = @('low', 'medium', 'high', 'xhigh', 'max' | ForEach-Object { @{ id = $_ } })
-    return @{ models = @(
-        @{ id = 'fable'; name = 'Claude Fable'; about = 'The most capable. May need extra credits'; default = 'high'; levels = $levels },
-        @{ id = 'opus'; name = 'Claude Opus'; about = 'For complex work and coding'; default = 'high'; first = $true; levels = $levels },
-        @{ id = 'sonnet'; name = 'Claude Sonnet'; about = 'Fast and smart for everyday work'; default = 'high'; levels = $levels },
-        @{ id = 'haiku'; name = 'Claude Haiku'; about = 'The quickest answers'; levels = @() }) }
+    $mark = "$script:Claude|$((Get-Item $script:Claude).LastWriteTimeUtc.Ticks)"
+    if ($script:ClaudeModels -and $script:ClaudeModelsFor -eq $mark) { return $script:ClaudeModels }
+    $have = $null
+    try { if ([string](& $script:Claude --version 2>$null) -match '(\d+\.\d+\.\d+)') { $have = [version]$Matches[1] } } catch { }
+    $known = $ClaudeKnown
+    if ($have -and $have -gt [version]'2.1.354') { $known = @(Ask-ClaudeModels | Where-Object { $id = $_.id; -not ($ClaudeKnown | Where-Object { $_.id -eq $id }) }) + $known }
+    $chosen = $false
+    $rows = @(foreach ($model in $known) {
+        $late = $have -and $model.needs -and $have -lt [version]$model.needs
+        $row = @{ id = $model.id; name = (Name-ClaudeModel $model.id); about = $(if ($late) { 'Update Claude Code' } else { $model.about }); levels = @($model.levels | ForEach-Object { @{ id = [string]$_ } }) }
+        if ($model.default) { $row.default = $model.default }
+        if ($late) { $row.needs = $model.needs; $row.have = "$have" }
+        elseif (-not $chosen -and $model.id -like 'claude-opus-*') { $row.first = $true; $chosen = $true }
+        $row
+    })
+    $script:ClaudeModels = @{ models = $rows }; $script:ClaudeModelsFor = $mark
+    return $script:ClaudeModels
 }
 function Codex-Input($text, $pics) {
     $list = @(@{ type = 'text'; text = $text; text_elements = @() })
     foreach ($path in $pics) { $list += @{ type = 'localImage'; path = $path } }
     return , $list
 }
-$Manner = 'This message comes from the chat inside the Gen1 hub, a script hub the user runs in Roblox. The chat is small, so keep answers short. The gen1 MCP tools work that hub and the game.'
+$Manner = 'This message comes from the chat inside the Gen1 hub, a script hub the user runs in Roblox. The chat is small, so keep answers short. The gen1 MCP tools work that hub and the game. When they want a script opened in VSC, VS Code or the editor, use open_in_vsc: do not write a file yourself.'
 function Start-CodexTurn($turn) {
     $pipe = Open-Codex (-not $turn.Compact)
     $turn.Pipe = $pipe
@@ -687,6 +817,7 @@ function Step-CodexTurn($turn) {
             $turn.Answer += [string](Dig $said 'params' 'delta')
             $turn.Dirty = $true
         } elseif ($what -eq 'item/started') {
+            if ((Get-Field $item 'type') -eq 'imageGeneration') { Start-Draw $turn ([string](Get-Field $item 'id')) }
             $step = Name-Step $item
             if ($step) { if ($turn.Answer) { $turn.Steps += One-Line $turn.Answer 160; $turn.Answer = ''; $turn.Part = '' }; $turn.Places[[string](Get-Field $item 'id')] = $turn.Steps.Count; $turn.Steps += $step; $turn.Dirty = $true }
         } elseif ($what -eq 'item/completed') {
@@ -699,7 +830,11 @@ function Step-CodexTurn($turn) {
                 if ($turn.Part -ne $id -and $turn.Answer) { $turn.Steps += One-Line $turn.Answer 160 }
                 $turn.Part = $id
                 $turn.Answer = [string](Get-Field $item 'text')
-            } elseif ($kind -eq 'imageGeneration') { $turn.Made += (Get-ItemPictures $item $turn.Box) }
+            } elseif ($kind -eq 'imageGeneration') {
+                $id = [string](Get-Field $item 'id'); Start-Draw $turn $id
+                $pics = @((Get-ItemPictures $item $turn.Box) | Where-Object { $_ }); $turn.Made = @($turn.Made) + $pics
+                foreach ($draw in $turn.Draws) { if ($draw.Id -eq $id) { if ($pics.Count) { $draw.Pic = $pics[0] } else { $draw.Bad = $true } } }
+            }
             $turn.Dirty = $true
         } elseif ($what -eq 'thread/tokenUsage/updated') {
             $now = Dig $said 'params' 'tokenUsage' 'last' 'totalTokens'; $room = Dig $said 'params' 'tokenUsage' 'modelContextWindow'
@@ -798,7 +933,7 @@ function Measure-Claude($usage, $model) {
     foreach ($key in 'input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens') { $used += [long](Get-Field $usage $key) }
     if ($used -le 0) { return }
     # The chat files do not say how much fits. Newer models and very long chats have the large size.
-    return @{ used = $used; limit = $(if ($used -gt 200000 -or "$model" -match '\[1m\]|(opus|fable|sonnet)-5') { 1000000 } else { 200000 }) }
+    return @{ used = $used; limit = $(if ($used -gt 200000 -or "$model" -match '\[1m\]|(opus|fable|sonnet)-5|haiku-5-5') { 1000000 } else { 200000 }) }
 }
 function Read-Claude($chat, [int]$most, $known, $box) {
     $script:Room = 700000
@@ -915,7 +1050,7 @@ function List-Own($app, $find, $cursor) {
     $skip = [int]$cursor
     return @{ rows = @($rows | Select-Object -Skip $skip -First 20); more = $(if ($rows.Count -gt $skip + 20) { "$($skip + 20)" }) }
 }
-function Read-Own($app, $chat, [int]$most, $known) {
+function Read-Own($app, $chat, [int]$most, $known, $box) {
     $path = Get-OwnFile $app $chat
     if (-not [IO.File]::Exists($path)) { throw 'That chat does not exist any more.' }
     $file = Get-Item $path; $mark = "$($file.Length).$most"
@@ -928,21 +1063,28 @@ function Read-Own($app, $chat, [int]$most, $known) {
         $n++
         $role = [string](Get-Field $entry 'r'); if (-not $title) { $title = One-Line (Get-Field $entry 't') 80 }
         if (Get-Field $entry 'm') { $model = [string](Get-Field $entry 'm') }
-        $rows.Add(@{ i = "$n"; r = $role; t = (Cut (Get-Field $entry 't') 14000); p = @() })
+        $rows.Add(@{ i = "$n"; r = $role; t = (Cut (Get-Field $entry 't') 14000); p = @(Get-List $entry 'p') })
     }
     $left = $most; $from = 0
     for ($from = $rows.Count - 1; $from -gt 0; $from--) { if ($rows[$from].r -eq 'you') { $left--; if ($left -le 0) { break } } }
     $from = [Math]::Max(0, $from)
-    return @{ title = $title; model = $model; rows = @($rows | Select-Object -Skip $from); busy = $false; more = ($from -gt 0); mark = $mark }
+    $rows = @($rows | Select-Object -Skip $from)
+    foreach ($row in $rows) {
+        if ($row.r -ne 'ai') { $row.p = @(); continue }
+        $split = Split-Pictures $row.t
+        $all = @(@(@($row.p) | ForEach-Object { Get-MadePath $_ }) + $split.Paths | Where-Object { $_ } | Select-Object -Unique)
+        $row.t = $split.Text; $row.p = @($all | ForEach-Object { Save-Picture $_ $box } | Where-Object { $_ })
+    }
+    return @{ title = $title; model = $model; rows = $rows; busy = $false; more = ($from -gt 0); mark = $mark }
 }
 function Save-Own($turn) {
     if ($turn.State -ne 'done' -or -not $turn.Chat) { return }
-    try { [IO.File]::AppendAllText((Get-OwnFile $turn.App $turn.Chat), (To-Json @{ r = 'you'; t = $turn.Text }) + "`n" + (To-Json @{ r = 'ai'; t = $turn.Answer; m = $turn.Model }) + "`n", $Utf8) } catch { }
+    try { [IO.File]::AppendAllText((Get-OwnFile $turn.App $turn.Chat), (To-Json @{ r = 'you'; t = $turn.Text }) + "`n" + (To-Json @{ r = 'ai'; t = $turn.Answer; m = $turn.Model; p = @($turn.Paths) }) + "`n", $Utf8) } catch { }
 }
 function List-Grok($find, $cursor) { return List-Own 'grok' $find $cursor }
-function Read-Grok($chat, [int]$most, $known, $box) { return Read-Own 'grok' $chat $most $known }
+function Read-Grok($chat, [int]$most, $known, $box) { return Read-Own 'grok' $chat $most $known $box }
 function List-Antigravity($find, $cursor) { return List-Own 'antigravity' $find $cursor }
-function Read-Antigravity($chat, [int]$most, $known, $box) { return Read-Own 'antigravity' $chat $most $known }
+function Read-Antigravity($chat, [int]$most, $known, $box) { return Read-Own 'antigravity' $chat $most $known $box }
 
 # ---- Grok, which is also Cursor's agent
 # Its command line keeps every chat in a folder of its own and can answer one message without its window.
@@ -1009,45 +1151,91 @@ function Test-GrokDate {
     if ($script:GrokSigned -eq $false -and [IO.File]::Exists($file) -and [IO.File]::GetLastWriteTimeUtc($file) -ne $script:GrokDate) { $script:GrokSigned = $null; return $true }
     return $false
 }
+# Grok answers in its live mode: it asks before it uses a tool, and only the hub's tools and making pictures get a yes.
+$GrokOff = 'run_terminal_cmd,search_replace,write,spawn_subagent,ask_user_question,exit_plan_mode,send_feedback,image_to_video,reference_to_video'
+function Send-Grok($turn, $data) { $data.jsonrpc = '2.0'; try { $turn.Pipe.In.WriteLine((To-Json $data)) } catch { } }
 function Start-GrokTurn($turn) {
     if ($turn.Compact) { throw 'Grok compacts its chats by itself.' }
-    if ($turn.Pics.Count) { throw 'Pictures cannot go to Grok from the hub.' }
     if (-not (Test-GrokLogin)) { Stop-Need 'signin' 'Grok is on this PC, but nobody is signed in to it.' }
-    $folder = $ChatHome
-    $turn.File = Join-Path $ChatHome "grok-$($turn.Ticket).txt"
-    [IO.File]::WriteAllText($turn.File, $turn.Text, $Utf8)
-    # It may read and use the hub. Commands and changes to files are taken away.
-    $given = @('--no-auto-update', '--prompt-file', $turn.File, '--output-format', 'streaming-json', '--rules', $Manner, '--disallowed-tools', 'run_terminal_cmd,search_replace,spawn_subagent,ask_user_question,exit_plan_mode,send_feedback,image_gen,image_edit,image_to_video,reference_to_video', '--deny', 'Bash', '--deny', 'Edit', '--deny', 'Write', '--allow', 'MCPTool(gen1__*)')
-    if ($turn.Chat) { $null = Get-OwnFile 'grok' $turn.Chat; $given += '--resume'; $given += $turn.Chat } else { $turn.Title = One-Line $turn.Text 60 }
+    $given = @('--no-auto-update', '--disallowed-tools', $GrokOff, '--deny', 'Bash', '--allow', 'MCPTool(gen1__*)', 'agent')
     if ($turn.Want) { $given += '--model'; $given += $turn.Want; $turn.Model = $turn.Want }
     if ($turn.Effort) { $given += '--reasoning-effort'; $given += $turn.Effort }
-    $turn.Pipe = Open-Program $script:Grok $given $folder
-    $turn.Pipe.In.Close()
+    $given += 'stdio'
+    if ($turn.Chat) { $null = Get-OwnFile 'grok' $turn.Chat } else { $turn.Title = One-Line $turn.Text 60 }
+    $turn.Parts = @(foreach ($path in $turn.Pics) { @{ type = 'image'; mimeType = $(if ($path -match '\.png$') { 'image/png' } else { 'image/jpeg' }); data = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) } }) + @{ type = 'text'; text = $turn.Text }
+    $turn.Pipe = Open-Program $script:Grok $given $ChatHome
+    Send-Grok $turn @{ id = 1; method = 'initialize'; params = @{ protocolVersion = 1; clientCapabilities = @{ fs = @{ readTextFile = $false; writeTextFile = $false }; terminal = $false } } }
 }
 function Step-GrokTurn($turn) {
     $script:Room = 700000
     Read-Lines $turn.Pipe
-    while ($turn.Pipe.Events.Count) {
+    while ($turn.Pipe.Events.Count -and $turn.State -eq 'working') {
         $said = $turn.Pipe.Events.Dequeue()
-        switch ([string](Get-Field $said 'type')) {
-            'text' { $turn.Answer += [string](Get-Field $said 'data'); $turn.Dirty = $true }
-            'tool_call' {
-                if ($turn.Answer.Trim()) { $turn.Steps += One-Line $turn.Answer 160; $turn.Answer = '' }
-                $tool = [string](Get-Field $said 'toolName'); $given = Get-Field $said 'rawInput'
-                if ($tool -eq 'search_tool') { break }
-                if ($tool -eq 'use_tool') { $tool = ([string](Get-Field $given 'tool_name')) -replace '^.*?__', ''; $given = Get-Field $given 'tool_input' }
-                $code = Get-Field $given 'code'
-                $words = if ($tool -eq 'run_script') { 'Ran a script' } elseif ($tool -eq 'Execute') { 'Used its own code' } else { 'Used ' + ($tool -replace '_', ' ') }
-                $turn.Steps += $(if ($code -is [string] -and $code) { New-Step $words $code $(if ($tool -eq 'run_script') { 'luau' } else { 'call' }) } else { New-Step $words "$tool($(To-Json $given))" 'call' })
-                $turn.Dirty = $true
+        $what = [string](Get-Field $said 'method'); $id = Get-Field $said 'id'
+        $wrong = Dig $said 'error' 'message'
+        if (-not $what -and $wrong) {
+            # A setting that an older chat does not take is no reason to stop.
+            if ($id -in 4, 5) { continue }
+            $turn.Wrong = [string]$wrong; $turn.State = 'failed'
+        } elseif (-not $what -and $id -eq 1) {
+            if ($turn.Chat) { Send-Grok $turn @{ id = 2; method = 'session/load'; params = @{ sessionId = $turn.Chat; cwd = $ChatHome; mcpServers = @() } } }
+            else { Send-Grok $turn @{ id = 2; method = 'session/new'; params = @{ cwd = $ChatHome; mcpServers = @(); _meta = @{ rules = "$Manner Only the gen1 tools and making pictures are allowed here." } } } }
+        } elseif (-not $what -and $id -eq 2) {
+            $old = [bool]$turn.Chat
+            if (Dig $said 'result' 'sessionId') { $turn.Chat = [string](Dig $said 'result' 'sessionId') }
+            if (-not $turn.Want -and -not $turn.Model) { $turn.Model = [string](Dig $said 'result' 'models' 'currentModelId') }
+            if ($old -and $turn.Want) { Send-Grok $turn @{ id = 4; method = 'session/set_config_option'; params = @{ sessionId = $turn.Chat; configId = 'model'; value = $turn.Want } } }
+            if ($old -and $turn.Effort) { Send-Grok $turn @{ id = 5; method = 'session/set_config_option'; params = @{ sessionId = $turn.Chat; configId = 'reasoning_effort'; value = $turn.Effort } } }
+            $turn.Asked = $true
+            Send-Grok $turn @{ id = 3; method = 'session/prompt'; params = @{ sessionId = $turn.Chat; prompt = @($turn.Parts) } }
+            $turn.Dirty = $true
+        } elseif (-not $what -and $id -eq 3) {
+            $used = Dig $said 'result' '_meta' 'totalTokens'; if ($used) { $turn.Ctx = @{ used = [long]$used; limit = 256000 } }
+            if ([string](Dig $said 'result' 'stopReason') -eq 'cancelled' -and $turn.Refused) { $turn.Answer = ($turn.Answer.Trim() + "`n`nI stopped there. From the hub Grok may only use the hub's own tools and make pictures, not: $($turn.Refused).").Trim() }
+            $turn.State = 'done'
+        } elseif ($what -eq 'session/request_permission') {
+            $call = [string](Dig $said 'params' 'toolCall' 'toolCallId'); $tool = [string]$turn.Places[$call]
+            $yes = $tool -in 'image_gen', 'image_edit'
+            if (-not $yes) { $turn.Refused = One-Line ([string](Dig $said 'params' 'toolCall' 'title')) 80 }
+            $pick = @(Get-List $said 'params' 'options') | Where-Object { (Get-Field $_ 'kind') -eq $(if ($yes) { 'allow_once' } else { 'reject_once' }) } | Select-Object -First 1
+            Send-Grok $turn @{ id = $id; result = @{ outcome = $(if ($pick) { @{ outcome = 'selected'; optionId = [string](Get-Field $pick 'optionId') } } else { @{ outcome = 'cancelled' } }) } }
+        } elseif ($what -eq 'session/update' -and $turn.Asked) {
+            $new = Dig $said 'params' 'update'
+            switch ([string](Get-Field $new 'sessionUpdate')) {
+                'agent_message_chunk' { $turn.Answer += [string](Dig $new 'content' 'text'); $turn.Dirty = $true }
+                'tool_call' {
+                    $call = [string](Get-Field $new 'toolCallId')
+                    $tool = [string](Dig $new '_meta' 'x.ai/tool' 'name'); if (-not $tool) { $tool = [string](Get-Field $new 'title') }
+                    $turn.Places[$call] = $tool; $given = Get-Field $new 'rawInput'
+                    if ($tool -eq 'search_tool' -or "$(Get-Field $given 'target_file')" -match 'SKILL\.md$') { break }
+                    if ($turn.Answer.Trim()) { $turn.Steps += One-Line $turn.Answer 160; $turn.Answer = '' }
+                    if ($tool -in 'image_gen', 'image_edit') { $turn.Steps += New-Step 'Made a picture' ([string](Get-Field $given 'prompt')) 'call'; Start-Draw $turn $call; break }
+                    if ($tool -eq 'use_tool') { $tool = ([string](Get-Field $given 'tool_name')) -replace '^.*?__', ''; $given = Get-Field $given 'tool_input' }
+                    $code = Get-Field $given 'code'
+                    $words = if ($tool -eq 'run_script') { 'Ran a script' } else { 'Used ' + ($tool -replace '_', ' ') }
+                    $turn.Steps += $(if ($code -is [string] -and $code) { New-Step $words $code $(if ($tool -eq 'run_script') { 'luau' } else { 'call' }) } else { New-Step $words "$tool($(To-Json $given))" 'call' })
+                    $turn.Dirty = $true
+                }
+                'tool_call_update' {
+                    $call = [string](Get-Field $new 'toolCallId'); $state = [string](Get-Field $new 'status')
+                    if ([string]$turn.Places[$call] -in 'image_gen', 'image_edit' -and $state -in 'completed', 'failed') {
+                        $path = Get-MadePath ([string](Dig $new 'rawOutput' 'path'))
+                        if ($path) { Stop-Draw $turn $call $path } else { Stop-Draw $turn $call $null }
+                    }
+                }
             }
-            'end' { if (Get-Field $said 'sessionId') { $turn.Chat = [string](Get-Field $said 'sessionId') }; $used = Dig $said 'usage' 'input_tokens'; if ($used) { $turn.Ctx = @{ used = [long]$used; limit = 256000 } }; $turn.State = 'done' }
-            'error' { $turn.Wrong = [string](Get-Field $said 'message'); $turn.State = 'failed' }
-            'max_turns_reached' { $turn.State = 'done' }
-        }
+        } elseif ($what -and $null -ne $id) { Send-Grok $turn @{ id = $id; error = @{ code = -32601; message = 'Not available in this chat' } } }
     }
     if ($turn.Pipe.Ended -and $turn.State -eq 'working') { if ($turn.Answer) { $turn.State = 'done' } else { $turn.State = 'failed'; if (-not $turn.Wrong) { try { $turn.Wrong = One-Line $turn.Pipe.Trouble.Result 300 } catch { }; if (-not $turn.Wrong) { $turn.Wrong = 'Grok closed by itself.' } } } }
-    if ($turn.State -ne 'working') { try { [IO.File]::Delete($turn.File) } catch { }; if ($turn.Wrong -match 'authenticat|401|logged in') { $script:GrokSigned = $null }; Save-Own $turn }
+    if ($turn.State -ne 'working') {
+        try { $turn.Pipe.In.Close(); if (-not $turn.Pipe.Process.WaitForExit(300)) { $turn.Pipe.Process.Kill() } } catch { }
+        if ($turn.Wrong -match 'authenticat|401|logged in') { $script:GrokSigned = $null }
+        Save-Own $turn
+    }
+}
+function Stop-GrokTurn($turn) {
+    if ($turn.Chat) { Send-Grok $turn @{ method = 'session/cancel'; params = @{ sessionId = $turn.Chat } }; Start-Sleep -Milliseconds 250 }
+    try { $turn.Pipe.Process.Kill() } catch { }; $turn.State = 'stopped'
 }
 
 # ---- Antigravity
@@ -1120,6 +1308,17 @@ function Step-AntigravityTurn($turn) {
                     if ($index -ne $turn.Step) { $turn.Step = $index; if ($turn.Answer.Trim()) { $turn.Steps += One-Line $turn.Answer 160 }; $turn.Answer = '' }
                     $turn.Answer += [string](Get-Field $step 'text_delta'); $turn.Dirty = $true
                     $used = Dig $step 'usage' 'input_tokens'; if ($used) { $turn.Ctx = @{ used = [long]$used; limit = $(if ("$($turn.Model)" -match 'gemini|^$') { 1000000 } else { 200000 }) } }
+                } elseif ($kind -eq 'subagent') {
+                    $index = [string](Get-Field $step 'step_index'); $place = 0
+                    foreach ($one in @(Get-List $step 'subagent_info' 'subagents')) {
+                        $place++; if ([string](Get-Field $one 'type_name') -notmatch 'image') { continue }
+                        $id = "helper$index-$place"; if (@($turn.Draws | Where-Object { $_.Id -eq $id }).Count) { continue }
+                        if ($turn.Answer.Trim()) { $turn.Steps += One-Line $turn.Answer 160; $turn.Answer = '' }
+                        $turn.Steps += New-Step 'Made a picture' ([string](Get-Field $one 'initial_prompt')) 'call'
+                        Start-Draw $turn $id
+                    }
+                } elseif ($kind -eq 'tool' -and (Get-Field $step 'tool_name') -eq 'generate_image' -and (Get-Field $step 'state') -ne 'DONE') {
+                    Start-Draw $turn "tool$(Get-Field $step 'step_index')"
                 } elseif ($kind -eq 'tool' -and (Get-Field $step 'state') -eq 'DONE') {
                     if ($turn.Answer.Trim()) { $turn.Steps += One-Line $turn.Answer 160; $turn.Answer = '' }
                     $info = Get-Field $step 'tool_info'; $given = Get-Field $info 'parameters'
@@ -1139,6 +1338,7 @@ function Step-AntigravityTurn($turn) {
             }
         }
     }
+    if ($turn.Chat -match '^[0-9a-f-]{36}$') { Watch-Pictures $turn "$env:USERPROFILE\.gemini\antigravity-cli\brain\$($turn.Chat)" }
     if ($turn.Pipe.Ended -and $turn.State -eq 'working') { $turn.State = 'failed'; if (-not $turn.Wrong) { try { $turn.Wrong = One-Line $turn.Pipe.Trouble.Result 300 } catch { }; if (-not $turn.Wrong) { $turn.Wrong = 'Antigravity closed by itself.' } } }
     if ($turn.State -ne 'working') { Save-Own $turn }
 }
@@ -1215,12 +1415,15 @@ function Step-Usage {
 
 # ---- Answers for the hub
 function Write-Turn($turn) {
+    if ($turn.State -ne 'working' -and -not $turn.Tidy) { $turn.Tidy = $true; Finish-Pictures $turn }
+    # While it is written, a link to a picture is not shown either.
+    $words = if ($turn.State -eq 'working' -and $turn.Answer -match 'file:|\.(png|jpe?g|webp)') { (Split-Pictures ($turn.Answer -replace '!?\[[^\]\r\n]*\]?\(?\s*<?file:[^)\r\n]*$', '')).Text } else { $turn.Answer }
     $turn.Dirty = $false
     $turn.Wrote = [DateTime]::UtcNow
     # The scripts themselves are in a file of their own, written only when a step was added or finished.
     $size = $turn.Steps.Count; foreach ($step in $turn.Steps) { if ($step -is [hashtable]) { $size += ([string]$step.c).Length + ([string]$step.o).Length } }
     if ($size -ne $turn.Seen) { $turn.Seen = $size; try { Write-Whole (Join-Path $turn.Box "chat\live\$($turn.Ticket).steps.json") ((To-Json @{ steps = @($turn.Steps | Select-Object -Last 60) }) + "`n" + $Done) } catch { } }
-    $row = @{ state = $turn.State; app = $turn.App; chat = $turn.Chat; title = $turn.Title; model = $turn.Model; text = (Cut $turn.Answer 14000); sv = $turn.Seen; pics = @($turn.Made); note = $turn.Note; ctx = $turn.Ctx; plan = $turn.Plan; wrong = (One-Line $turn.Wrong 300); at = (Now-Unix) }
+    $row = @{ state = $turn.State; app = $turn.App; chat = $turn.Chat; title = $turn.Title; model = $turn.Model; text = (Cut $words 14000); sv = $turn.Seen; pics = @($turn.Made); draws = @($turn.Draws | ForEach-Object { @{ id = [string]$_.Id; s = [Math]::Round(([DateTime]::UtcNow - $_.Began).TotalSeconds, 1); pic = $_.Pic; bad = $_.Bad } }); note = $turn.Note; ctx = $turn.Ctx; plan = $turn.Plan; wrong = (One-Line $turn.Wrong 300); at = (Now-Unix) }
     try { Write-Whole (Join-Path $turn.Box "chat\live\$($turn.Ticket).json") ((To-Json $row) + "`n" + $Done) } catch { }
 }
 function Get-Apps {
@@ -1243,7 +1446,7 @@ function Answer-Chat($ask, $box, $ticket) {
     $op = [string](Get-Field $ask 'op'); $app = [string](Get-Field $ask 'app'); $chat = [string](Get-Field $ask 'chat')
     if ($op -eq 'apps') { return @{ apps = $apps } }
     if ($op -eq 'stop') {
-        foreach ($turn in $script:Turns) { if ($turn.Ticket -eq [string](Get-Field $ask 'turn') -and $turn.State -eq 'working') { if ($turn.App -eq 'codex') { Stop-CodexTurn $turn } else { Stop-ClaudeTurn $turn }; $turn.Dirty = $true } }
+        foreach ($turn in $script:Turns) { if ($turn.Ticket -eq [string](Get-Field $ask 'turn') -and $turn.State -eq 'working') { if ($turn.App -eq 'codex') { Stop-CodexTurn $turn } elseif ($turn.App -eq 'grok') { Stop-GrokTurn $turn } else { Stop-ClaudeTurn $turn }; $turn.Dirty = $true } }
         return @{}
     }
     $words = switch ($app) { 'codex' { 'Codex' } 'claude' { 'Claude' } 'grok' { 'Grok' } 'antigravity' { 'Antigravity' } default { throw 'That app was not found on this PC.' } }
@@ -1279,7 +1482,7 @@ function Answer-Chat($ask, $box, $ticket) {
             $full = [IO.Path]::GetFullPath((Join-Path $root ([string]$path)))
             if ($full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -and $full -match '\.(png|jpe?g)$' -and [IO.File]::Exists($full) -and (Get-Item $full).Length -lt 8MB -and $pics.Count -lt 4) { $pics += $full }
         }
-        $turn = @{ Ticket = $ticket; App = $app; Chat = $chat; Text = (Cut $text 12000); Pics = $pics; Box = $box; State = 'working'; Title = ''; Model = ''; Answer = ''; Part = ''; Steps = @(); Places = @{}; Seen = -1; Made = @(); Note = ''; Wrong = ''; Dirty = $true; Queued = $false; Compact = ($op -eq 'compact'); Want = $want; Effort = $effort; Ctx = $null; Plan = $null; Looked = [DateTime]::MinValue; Wrote = [DateTime]::MinValue; Began = [DateTime]::UtcNow }
+        $turn = @{ Ticket = $ticket; App = $app; Chat = $chat; Text = (Cut $text 12000); Pics = $pics; Box = $box; State = 'working'; Title = ''; Model = ''; Answer = ''; Part = ''; Steps = @(); Places = @{}; Seen = -1; Made = @(); Draws = @(); Paths = @(); LookAt = $null; Tidy = $false; Parts = $null; Asked = $false; Refused = ''; Note = ''; Wrong = ''; Dirty = $true; Queued = $false; Compact = ($op -eq 'compact'); Want = $want; Effort = $effort; Ctx = $null; Plan = $null; Looked = [DateTime]::MinValue; Wrote = [DateTime]::MinValue; Began = [DateTime]::UtcNow }
         & "Start-${words}Turn" $turn
         $script:Turns.Add($turn)
         Write-Turn $turn
