@@ -1,5 +1,6 @@
 # Removes the Gen1 MCP and the Gen1 media helper from this PC. Songs and videos you downloaded stay in your executor's workspace.
 # With -McpOnly the media helper stays.
+# Copies of Antigravity chats that started in the hub go too. The chats stay in Antigravity itself.
 param([switch]$McpOnly)
 $ErrorActionPreference = 'Stop'
 $folder = Join-Path $env:LOCALAPPDATA 'Gen1Helper'
@@ -70,7 +71,7 @@ if ($claude) {
 }
 
 Set-Location $user
-$files = @('gen1-mcp.ps1', 'gen1-tools.json', 'chat-allowed.txt')
+$files = @('gen1-mcp.ps1', 'gen1-tools.json', 'chat-allowed.txt', 'chat-allowed-grok.txt', 'chat-allowed-antigravity.txt', 'chats')
 if (-not $McpOnly) {
     $script = Join-Path $folder 'YouTube-Downloader.pyw'
     Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($script) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }

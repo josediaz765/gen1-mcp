@@ -1,6 +1,6 @@
 # Gen1 MCP
 
-Connects AI apps such as Claude Code, Codex, Antigravity, Grok and Cursor to the Gen1 hub in Roblox, and installs the media helper the hub uses for MP3 and MP4. Everything runs on your own Windows PC.
+Connects AI apps such as Claude Code, Codex, Antigravity, Grok and Cursor to the Gen1 hub in Roblox, lets you chat with them there, and installs the media helper the hub uses for MP3 and MP4. Everything runs on your own Windows PC.
 
 ## Set it up
 
@@ -16,6 +16,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\gen1-setup.ps1"
 Restart your AI apps once. Then join a game, run the hub and ask your AI: *what is in my Gen1 hub?*
 
 Only the MCP, without the media helper: run `$env:GEN1_NO_MEDIA = '1'` first.
+
+## Chat with Grok and Antigravity in the hub
+
+Claude Code and Codex work in the hub's chat once they are on your PC. Grok (also known as Cursor's agent) and Antigravity need their official command line tool. Ask your AI to *set up Grok and Antigravity for my Gen1 hub*, or do it yourself:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/josediaz765/gen1-mcp/main/setup.ps1 -OutFile "$env:TEMP\gen1-setup.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\gen1-setup.ps1" -Apps grok,antigravity
+```
+
+If you are not signed in, a window opens where you do that in your browser. After that, the model button beside Send in the hub's chat picks their model and reasoning.
 
 ## What setup does
 
