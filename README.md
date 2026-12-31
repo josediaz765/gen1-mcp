@@ -44,6 +44,10 @@ You decide in the hub which tools an AI may use, and scripts are shown to you be
 
 The media helper and its control panel, <http://127.0.0.1:38964>, listen on `127.0.0.1` only. Other computers cannot reach them.
 
+## Companion moves
+
+The emotes, sword moves and the sword of the hub's companion are a module of their own in [companion](companion). You can use it in your own scripts.
+
 ## Remove
 
 ```powershell
