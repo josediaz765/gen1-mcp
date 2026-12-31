@@ -1051,10 +1051,10 @@ function Models-Antigravity {
     if ($script:AgyModels -and ([DateTime]::UtcNow - $script:AgyModelsAt).TotalMinutes -lt 10) { return $script:AgyModels }
     if (-not (Test-AntigravityLogin)) { Stop-Need 'signin' 'Antigravity is on this PC, but nobody is signed in to its command line.' }
     $said = Ask-Tool $script:Antigravity @('models') 30
-    # "gemini-4-neon-high   Gemini Neon (High)": one line for every model and level.
+    # "gemini-4-neon-high <tab> Gemini Neon (High)": one line for every model and level. Its usual level comes first.
     $rows = New-Object Collections.Generic.List[object]; $known = @{}
     foreach ($line in $said.Text.Split("`n")) {
-        if ($line -notmatch '^\s*[*-]?\s*([a-z0-9][\w.\-]+)\s{2,}(\S.*?)\s*$') { continue }
+        if ($line -notmatch '^\s*[*-]?\s*([a-z0-9][\w.\-]+)(?:\t\s*|\s{2,})(\S.*?)\s*$') { continue }
         $id = $Matches[1]; $name = $Matches[2]; $level = ''
         if ($id -match '^(.+)-(minimal|low|medium|high|xhigh|max)$' -and $name -match '^(.+?)\s*\([^()]+\)$') { $name = $Matches[1]; $null = $id -match '^(.+)-(minimal|low|medium|high|xhigh|max)$'; $id = $Matches[1]; $level = $Matches[2] }
         if (-not $known.ContainsKey($id)) { $known[$id] = @{ id = $id; name = $name; about = ''; default = ''; first = ($rows.Count -eq 0); levels = @() }; $rows.Add($known[$id]) }
@@ -1064,7 +1064,7 @@ function Models-Antigravity {
     foreach ($row in $rows) {
         $have = @($row.levels | ForEach-Object { $_.id })
         $row.levels = @('minimal', 'low', 'medium', 'high', 'xhigh', 'max' | Where-Object { $have -contains $_ } | ForEach-Object { @{ id = $_ } })
-        if ($have.Count) { $row.default = $(if ($row.id -match 'neon|helium' -and $have -contains 'high') { 'high' } elseif ($have -contains 'medium') { 'medium' } else { $row.levels[-1].id }) }
+        if ($have.Count) { $row.default = $have[0] }
     }
     $script:AgyModels = @{ models = $rows.ToArray() }; $script:AgyModelsAt = [DateTime]::UtcNow
     return $script:AgyModels
@@ -1152,7 +1152,7 @@ function Step-AntigravityTurn($turn) {
                 $end = Get-Field $said 'result'
                 if (Get-Field $end 'conversation_id') { $turn.Chat = [string](Get-Field $end 'conversation_id') }
                 $words = ([string](Get-Field $end 'response')).Trim()
-                if ((Get-Field $end 'status') -eq 'SUCCESS') { if ($words) { $turn.Answer = $words }; $turn.State = 'done' } else { $turn.Wrong = [string](Get-Field $end 'error'); $turn.State = 'failed' }
+                if ((Get-Field $end 'status') -eq 'SUCCESS') { if ($words) { $turn.Answer = $words }; $turn.State = 'done' } else { $turn.Wrong = ([string](Get-Field $end 'error')).Split("`n")[0]; $turn.State = 'failed' }
             }
         }
     }
@@ -1197,7 +1197,7 @@ function Answer-Chat($ask, $box, $ticket) {
     if (-not @($apps | Where-Object { $_.id -eq $app }).Count) {
         # Looked for again, so a tool that was just installed is found.
         $script:Looked2 = $false; $apps = Get-Apps
-        if (-not @($apps | Where-Object { $_.id -eq $app }).Count) { Stop-Need 'install' "$(switch ($app) { 'claude' { 'Claude Code' } 'grok' { 'The Grok program' } 'antigravity' { "Antigravity's command line" } default { $words } }) is not on this PC yet." }
+        if (-not @($apps | Where-Object { $_.id -eq $app }).Count) { Stop-Need 'install' "$(switch ($app) { 'claude' { 'Claude Code' } 'grok' { 'The Grok program' } 'antigravity' { "Antigravity's command line" } default { $words } }) is not on this PC yet. It is separate from the app." }
     }
     if ($op -eq 'models') { return (& "Models-$words") }
     # The first question named Codex and Claude Code, so the others have one of their own.
