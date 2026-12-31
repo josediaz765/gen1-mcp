@@ -1,6 +1,6 @@
 # Removes the Gen1 MCP and the Gen1 media helper from this PC. Songs and videos you downloaded stay in your executor's workspace.
 # With -McpOnly the media helper stays.
-# Copies of Antigravity chats that started in the hub go too. The chats stay in Antigravity itself.
+# Copies of Grok and Antigravity chats that started in the hub go too. The chats stay in those apps themselves.
 param([switch]$McpOnly)
 $ErrorActionPreference = 'Stop'
 $folder = Join-Path $env:LOCALAPPDATA 'Gen1Helper'

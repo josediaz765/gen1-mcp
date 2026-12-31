@@ -901,6 +901,49 @@ function Stop-ClaudeTurn($turn) { try { $turn.Pipe.Process.Kill() } catch { }; $
 # What is missing before an app can chat from the hub. The hub then offers the setup.
 function Stop-Need($what, $words) { $script:Need = $what; throw $words }
 
+# ---- Chats that start in the hub
+# Grok and Antigravity keep their chats in databases of their own. What was said from the hub is written down here as well, one small file each.
+function Get-OwnFile($app, $chat) { if ($chat -notmatch '^[0-9a-f-]{36}$') { throw 'That chat does not exist.' }; return Join-Path $ChatHome "$app-$chat.jsonl" }
+function List-Own($app, $find, $cursor) {
+    $rows = @()
+    foreach ($file in (Get-ChildItem (Join-Path $ChatHome "$app-*.jsonl") -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
+        try { $first = From-Json (Read-Part $file.FullName 0 20000).Split("`n")[0] } catch { continue }
+        $title = One-Line (Get-Field $first 't') 80
+        if ($find -and $title.IndexOf($find, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        $rows += @{ id = $file.BaseName.Substring($app.Length + 1); app = $app; title = $title; about = ''; at = ([DateTimeOffset]$file.LastWriteTimeUtc).ToUnixTimeSeconds() }
+    }
+    $skip = [int]$cursor
+    return @{ rows = @($rows | Select-Object -Skip $skip -First 20); more = $(if ($rows.Count -gt $skip + 20) { "$($skip + 20)" }) }
+}
+function Read-Own($app, $chat, [int]$most, $known) {
+    $path = Get-OwnFile $app $chat
+    if (-not [IO.File]::Exists($path)) { throw 'That chat does not exist any more.' }
+    $file = Get-Item $path; $mark = "$($file.Length).$most"
+    if ($known -and $known -eq $mark) { return @{ same = $true } }
+    $script:Room = 700000
+    $rows = New-Object Collections.Generic.List[object]; $n = 0; $title = ''; $model = ''
+    foreach ($line in (Read-Text $path).Split("`n")) {
+        if (-not $line.Trim()) { continue }
+        try { $entry = From-Json $line } catch { continue }
+        $n++
+        $role = [string](Get-Field $entry 'r'); if (-not $title) { $title = One-Line (Get-Field $entry 't') 80 }
+        if (Get-Field $entry 'm') { $model = [string](Get-Field $entry 'm') }
+        $rows.Add(@{ i = "$n"; r = $role; t = (Cut (Get-Field $entry 't') 14000); p = @() })
+    }
+    $left = $most; $from = 0
+    for ($from = $rows.Count - 1; $from -gt 0; $from--) { if ($rows[$from].r -eq 'you') { $left--; if ($left -le 0) { break } } }
+    $from = [Math]::Max(0, $from)
+    return @{ title = $title; model = $model; rows = @($rows | Select-Object -Skip $from); busy = $false; more = ($from -gt 0); mark = $mark }
+}
+function Save-Own($turn) {
+    if ($turn.State -ne 'done' -or -not $turn.Chat) { return }
+    try { [IO.File]::AppendAllText((Get-OwnFile $turn.App $turn.Chat), (To-Json @{ r = 'you'; t = $turn.Text }) + "`n" + (To-Json @{ r = 'ai'; t = $turn.Answer; m = $turn.Model }) + "`n", $Utf8) } catch { }
+}
+function List-Grok($find, $cursor) { return List-Own 'grok' $find $cursor }
+function Read-Grok($chat, [int]$most, $known, $box) { return Read-Own 'grok' $chat $most $known }
+function List-Antigravity($find, $cursor) { return List-Own 'antigravity' $find $cursor }
+function Read-Antigravity($chat, [int]$most, $known, $box) { return Read-Own 'antigravity' $chat $most $known }
+
 # ---- Grok, which is also Cursor's agent
 # Its command line keeps every chat in a folder of its own and can answer one message without its window.
 function Find-Grok {
@@ -913,7 +956,7 @@ function Test-GrokLogin {
     $date = if ([IO.File]::Exists($file)) { [IO.File]::GetLastWriteTimeUtc($file) } else { [DateTime]::MinValue }
     if ($null -ne $script:GrokSigned -and $date -eq $script:GrokDate -and (-not $script:GrokSigned -or ([DateTime]::UtcNow - $script:GrokAt).TotalMinutes -lt 10)) { return $script:GrokSigned }
     $said = Ask-Tool $script:Grok @('models') 20
-    $script:GrokSigned = $said.Text -notmatch 'not authenticated'; $script:GrokDate = $date; $script:GrokAt = [DateTime]::UtcNow
+    $script:GrokSigned = $said.Text -match 'You are logged in' -or $said.Text -notmatch 'not (authenticated|logged in)|sign in'; $script:GrokDate = $date; $script:GrokAt = [DateTime]::UtcNow
     return $script:GrokSigned
 }
 function Ask-Tool($file, $arguments, [int]$seconds) {
@@ -934,22 +977,30 @@ function Ask-Tool($file, $arguments, [int]$seconds) {
 }
 function Models-Grok {
     # Read from the list Grok saved, without starting Grok: it tidies its old chats when it starts, and looking at a list is no reason for that.
-    $rows = @()
-    $file = "$env:USERPROFILE\.grok\models_cache.json"
-    if (-not [IO.File]::Exists($file) -or ($script:GrokSigned -eq $false -and -not (Test-GrokDate))) { Stop-Need 'signin' 'Grok is on this PC, but nobody is signed in to it.' }
+    $file = "$env:USERPROFILE\.grok\agent-host\models_cache.json"
+    if (-not [IO.File]::Exists($file) -or ($script:GrokSigned -eq $false -and -not (Test-GrokDate))) { Stop-Need 'signin' 'Grok has to be updated and signed in once.' }
     if (([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($file)).TotalDays -gt 21) { Stop-Need 'signin' 'Grok was not used here for a while. It has to be updated and signed in once.' }
     $order = @('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-    try {
-        $all = Get-Field (From-Json (Read-Text $file)) 'models'
-        foreach ($key in $all.Keys) {
-            $info = Get-Field $all[$key] 'info'
-            if ((Get-Field $info 'hidden') -eq $true) { continue }
-            $levels = @(); $default = ''
-            foreach ($id in $order) { foreach ($level in @(Get-List $info 'reasoning_efforts')) { if ((Get-Field $level 'id') -eq $id) { $levels += @{ id = $id }; if ((Get-Field $level 'default') -eq $true) { $default = $id } } } }
-            $rows += @{ id = [string](Get-Field $info 'id'); name = [string](Get-Field $info 'name'); about = (One-Line (Get-Field $info 'description') 90); default = $default; first = ($rows.Count -eq 0); levels = $levels }
+    $rows = @()
+    $all = Get-Field (From-Json (Read-Text $file)) 'models'
+    foreach ($key in ($all.Keys | Sort-Object)) {
+        $info = $all[$key]; $id = [string](Get-Field $info 'name')
+        if (-not $id -or (Get-Field $info 'supportsAgent') -ne $true) { continue }
+        $have = @(); $usual = ''
+        foreach ($part in @(Get-List $info 'parameterDefinitions')) {
+            $name = [string](Get-Field $part 'id')
+            if ($name -notin 'reasoning_effort', 'effort', 'reasoning') { continue }
+            $have = @(foreach ($value in @(Get-List $part 'parameterType' 'enumParameter' 'values')) { ([string](Get-Field $value 'value')) -replace '^extra-high$', 'xhigh' })
+            foreach ($kind in @(Get-List $info 'variants')) { if (-not $usual -and (Get-Field $kind 'isDefaultNonMaxConfig') -eq $true) { foreach ($set in @(Get-List $kind 'parameterValues')) { if ((Get-Field $set 'id') -eq $name) { $usual = ([string](Get-Field $set 'value')) -replace '^extra-high$', 'xhigh' } } } }
         }
-    } catch { }
-    if (-not $rows.Count) { $rows += @{ id = 'grok-build'; name = 'Grok'; about = 'The standard model'; default = 'high'; first = $true; levels = @('low', 'medium', 'high' | ForEach-Object { @{ id = $_ } }) } }
+        if (-not $usual -and $have.Count) { $usual = $(if ($have -contains 'medium') { 'medium' } else { $have[0] }) }
+        # Grok's own first, then the ones Cursor shows by default, then the rest.
+        $rank = if ($id -match '^grok') { 0 } elseif ((Get-Field $info 'defaultOn') -eq $true) { 1 } else { 2 }
+        $rows += @{ id = $id; name = [string](Get-Field $info 'clientDisplayName'); about = $(if ($id -eq 'default') { 'Picks one for you' } else { '' }); default = $usual; first = $false; rank = $rank; at = $rows.Count
+            levels = @($order | Where-Object { $have -contains $_ } | ForEach-Object { @{ id = $_ } }) }
+    }
+    if (-not $rows.Count) { throw 'Grok gave no list of models.' }
+    $rows = @($rows | Sort-Object { $_.rank }, { $_.at }); $rows[0].first = $true
     return @{ models = $rows }
 }
 function Test-GrokDate {
@@ -957,52 +1008,6 @@ function Test-GrokDate {
     $file = "$env:USERPROFILE\.grok\auth.json"
     if ($script:GrokSigned -eq $false -and [IO.File]::Exists($file) -and [IO.File]::GetLastWriteTimeUtc($file) -ne $script:GrokDate) { $script:GrokSigned = $null; return $true }
     return $false
-}
-function Get-GrokChats {
-    foreach ($file in (Get-ChildItem "$env:USERPROFILE\.grok\sessions\*\*\summary.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
-        try { $about = From-Json (Read-Text $file.FullName) } catch { continue }
-        if (-not $about -or [int](Get-Field $about 'num_messages') -lt 1) { continue }
-        $title = [string](Get-Field $about 'generated_title'); if (-not $title) { $title = [string](Get-Field $about 'session_summary') }
-        @{ id = $file.Directory.Name; folder = $file.Directory.FullName; cwd = [string](Dig $about 'info' 'cwd'); title = (One-Line $(if ($title) { $title } else { 'Chat' }) 80); model = [string](Get-Field $about 'current_model_id'); at = ([DateTimeOffset]$file.LastWriteTimeUtc).ToUnixTimeSeconds() }
-    }
-}
-function Get-GrokChat($chat) {
-    if ($chat -notmatch '^[0-9a-f-]{36}$') { throw 'That chat does not exist.' }
-    foreach ($one in (Get-GrokChats)) { if ($one.id -eq $chat) { return $one } }
-    throw 'That chat does not exist any more.'
-}
-function List-Grok($find, $cursor) {
-    $all = @(Get-GrokChats | Where-Object { -not $find -or $_.title.IndexOf($find, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
-    $skip = [int]$cursor
-    $rows = @($all | Select-Object -Skip $skip -First 20 | ForEach-Object { @{ id = $_.id; app = 'grok'; title = $_.title; about = ''; at = $_.at } })
-    return @{ rows = $rows; more = $(if ($all.Count -gt $skip + 20) { "$($skip + 20)" }) }
-}
-function Read-Grok($chat, [int]$most, $known, $box) {
-    $script:Room = 700000
-    $about = Get-GrokChat $chat
-    $file = Get-Item (Join-Path $about.folder 'updates.jsonl') -ErrorAction SilentlyContinue
-    if (-not $file) { return @{ title = $about.title; model = $about.model; rows = @(); busy = $false; more = $false; mark = '0' } }
-    $mark = "$($file.Length).$most"
-    if ($known -and $known -eq $mark) { return @{ same = $true } }
-    $size = [Math]::Min($file.Length, 6000000)
-    $rows = New-Object Collections.Generic.List[object]; $talk = 0; $last = ''; $steps = @()
-    foreach ($line in (Read-Part $file.FullName (-$size) $size).Split("`n")) {
-        if ($line -notmatch '"sessionUpdate":"(user_message_chunk|agent_message_chunk|tool_call)"') { continue }
-        $kind = $Matches[1]
-        try { $entry = Dig (From-Json $line) 'params' 'update' } catch { continue }
-        if ($kind -eq 'tool_call') { $steps += New-Step (One-Line (Get-Field $entry 'title') 160) (To-Json (Get-Field $entry 'rawInput')) 'call'; $last = 'work'; continue }
-        $words = [string](Dig $entry 'content' 'text'); if (-not $words) { continue }
-        $role = if ($kind -eq 'user_message_chunk') { 'you' } else { 'ai' }
-        if ($steps.Count) { $rows.Add(@{ i = "$talk/work$($rows.Count)"; r = 'work'; s = @($steps | Select-Object -Last 60); ms = 0 }); $steps = @() }
-        if ($last -eq $role) { $rows[$rows.Count - 1].t += $words }
-        else { if ($role -eq 'you') { $talk++ }; $rows.Add(@{ i = "$talk/$role$($rows.Count)"; r = $role; t = $words; p = @() }) }
-        $last = $role
-    }
-    foreach ($row in $rows) { if ($row.t) { $row.t = Cut $row.t.Trim() $(if ($row.r -eq 'you') { 6000 } else { 14000 }) } }
-    $left = $most; $n = 0
-    for ($n = $rows.Count - 1; $n -gt 0; $n--) { if ($rows[$n].r -eq 'you') { $left--; if ($left -le 0) { break } } }
-    $n = [Math]::Max(0, $n)
-    return @{ title = $about.title; model = $about.model; rows = @($rows | Select-Object -Skip $n); busy = $false; more = ($n -gt 0 -or $size -lt $file.Length); mark = $mark }
 }
 function Start-GrokTurn($turn) {
     if ($turn.Compact) { throw 'Grok compacts its chats by itself.' }
@@ -1012,31 +1017,41 @@ function Start-GrokTurn($turn) {
     $turn.File = Join-Path $ChatHome "grok-$($turn.Ticket).txt"
     [IO.File]::WriteAllText($turn.File, $turn.Text, $Utf8)
     # It may read and use the hub. Commands and changes to files are taken away.
-    $given = @('--no-auto-update', '--prompt-file', $turn.File, '--output-format', 'streaming-json', '--rules', $Manner, '--disallowed-tools', 'run_terminal_cmd,search_replace', '--deny', 'Bash', '--deny', 'Edit', '--deny', 'Write', '--allow', 'MCPTool(gen1__*)')
-    if ($turn.Chat) { $about = Get-GrokChat $turn.Chat; if ([IO.Directory]::Exists($about.cwd)) { $folder = $about.cwd }; $given += '--resume'; $given += $turn.Chat } else { $turn.Title = One-Line $turn.Text 60 }
+    $given = @('--no-auto-update', '--prompt-file', $turn.File, '--output-format', 'streaming-json', '--rules', $Manner, '--disallowed-tools', 'run_terminal_cmd,search_replace,spawn_subagent,ask_user_question,exit_plan_mode,send_feedback,image_gen,image_edit,image_to_video,reference_to_video', '--deny', 'Bash', '--deny', 'Edit', '--deny', 'Write', '--allow', 'MCPTool(gen1__*)')
+    if ($turn.Chat) { $null = Get-OwnFile 'grok' $turn.Chat; $given += '--resume'; $given += $turn.Chat } else { $turn.Title = One-Line $turn.Text 60 }
     if ($turn.Want) { $given += '--model'; $given += $turn.Want; $turn.Model = $turn.Want }
     if ($turn.Effort) { $given += '--reasoning-effort'; $given += $turn.Effort }
     $turn.Pipe = Open-Program $script:Grok $given $folder
     $turn.Pipe.In.Close()
 }
 function Step-GrokTurn($turn) {
+    $script:Room = 700000
     Read-Lines $turn.Pipe
     while ($turn.Pipe.Events.Count) {
         $said = $turn.Pipe.Events.Dequeue()
         switch ([string](Get-Field $said 'type')) {
             'text' { $turn.Answer += [string](Get-Field $said 'data'); $turn.Dirty = $true }
-            'end' { if (Get-Field $said 'sessionId') { $turn.Chat = [string](Get-Field $said 'sessionId') }; $turn.State = 'done' }
+            'tool_call' {
+                if ($turn.Answer.Trim()) { $turn.Steps += One-Line $turn.Answer 160; $turn.Answer = '' }
+                $tool = [string](Get-Field $said 'toolName'); $given = Get-Field $said 'rawInput'
+                if ($tool -eq 'search_tool') { break }
+                if ($tool -eq 'use_tool') { $tool = ([string](Get-Field $given 'tool_name')) -replace '^.*?__', ''; $given = Get-Field $given 'tool_input' }
+                $code = Get-Field $given 'code'
+                $words = if ($tool -eq 'run_script') { 'Ran a script' } elseif ($tool -eq 'Execute') { 'Used its own code' } else { 'Used ' + ($tool -replace '_', ' ') }
+                $turn.Steps += $(if ($code -is [string] -and $code) { New-Step $words $code $(if ($tool -eq 'run_script') { 'luau' } else { 'call' }) } else { New-Step $words "$tool($(To-Json $given))" 'call' })
+                $turn.Dirty = $true
+            }
+            'end' { if (Get-Field $said 'sessionId') { $turn.Chat = [string](Get-Field $said 'sessionId') }; $used = Dig $said 'usage' 'input_tokens'; if ($used) { $turn.Ctx = @{ used = [long]$used; limit = 256000 } }; $turn.State = 'done' }
             'error' { $turn.Wrong = [string](Get-Field $said 'message'); $turn.State = 'failed' }
             'max_turns_reached' { $turn.State = 'done' }
         }
     }
     if ($turn.Pipe.Ended -and $turn.State -eq 'working') { if ($turn.Answer) { $turn.State = 'done' } else { $turn.State = 'failed'; if (-not $turn.Wrong) { try { $turn.Wrong = One-Line $turn.Pipe.Trouble.Result 300 } catch { }; if (-not $turn.Wrong) { $turn.Wrong = 'Grok closed by itself.' } } } }
-    if ($turn.State -ne 'working') { try { [IO.File]::Delete($turn.File) } catch { }; if ($turn.Wrong -match 'authenticat|401') { $script:GrokSigned = $false } }
+    if ($turn.State -ne 'working') { try { [IO.File]::Delete($turn.File) } catch { }; if ($turn.Wrong -match 'authenticat|401|logged in') { $script:GrokSigned = $null }; Save-Own $turn }
 }
 
 # ---- Antigravity
-# Its command line shares the sign-in of the Antigravity app. It keeps its chats in a database of its own, so the chats that
-# start in the hub are written down here as well, one small file each.
+# Its command line shares the sign-in of the Antigravity app. 
 function Find-Antigravity {
     foreach ($command in (Get-Command agy.exe -All -ErrorAction SilentlyContinue)) { return $command.Source }
     $path = "$env:LOCALAPPDATA\agy\bin\agy.exe"; if ([IO.File]::Exists($path)) { return $path }
@@ -1069,38 +1084,6 @@ function Models-Antigravity {
     $script:AgyModels = @{ models = $rows.ToArray() }; $script:AgyModelsAt = [DateTime]::UtcNow
     return $script:AgyModels
 }
-function Get-AntigravityFile($chat) { if ($chat -notmatch '^[0-9a-f-]{36}$') { throw 'That chat does not exist.' }; return Join-Path $ChatHome "antigravity-$chat.jsonl" }
-function List-Antigravity($find, $cursor) {
-    $rows = @()
-    foreach ($file in (Get-ChildItem (Join-Path $ChatHome 'antigravity-*.jsonl') -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
-        try { $first = From-Json (Read-Part $file.FullName 0 20000).Split("`n")[0] } catch { continue }
-        $title = One-Line (Get-Field $first 't') 80
-        if ($find -and $title.IndexOf($find, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-        $rows += @{ id = $file.BaseName.Substring(12); app = 'antigravity'; title = $title; about = ''; at = ([DateTimeOffset]$file.LastWriteTimeUtc).ToUnixTimeSeconds() }
-    }
-    $skip = [int]$cursor
-    return @{ rows = @($rows | Select-Object -Skip $skip -First 20); more = $(if ($rows.Count -gt $skip + 20) { "$($skip + 20)" }) }
-}
-function Read-Antigravity($chat, [int]$most, $known, $box) {
-    $path = Get-AntigravityFile $chat
-    if (-not [IO.File]::Exists($path)) { throw 'That chat does not exist any more.' }
-    $file = Get-Item $path; $mark = "$($file.Length).$most"
-    if ($known -and $known -eq $mark) { return @{ same = $true } }
-    $script:Room = 700000
-    $rows = New-Object Collections.Generic.List[object]; $n = 0; $title = ''; $model = ''
-    foreach ($line in (Read-Text $path).Split("`n")) {
-        if (-not $line.Trim()) { continue }
-        try { $entry = From-Json $line } catch { continue }
-        $n++
-        $role = [string](Get-Field $entry 'r'); if (-not $title) { $title = One-Line (Get-Field $entry 't') 80 }
-        if (Get-Field $entry 'm') { $model = [string](Get-Field $entry 'm') }
-        $rows.Add(@{ i = "$n"; r = $role; t = (Cut (Get-Field $entry 't') 14000); p = @() })
-    }
-    $left = $most; $from = 0
-    for ($from = $rows.Count - 1; $from -gt 0; $from--) { if ($rows[$from].r -eq 'you') { $left--; if ($left -le 0) { break } } }
-    $from = [Math]::Max(0, $from)
-    return @{ title = $title; model = $model; rows = @($rows | Select-Object -Skip $from); busy = $false; more = ($from -gt 0); mark = $mark }
-}
 function Start-AntigravityTurn($turn) {
     if ($turn.Compact) { throw 'Antigravity compacts its chats by itself.' }
     if ($turn.Pics.Count) { throw 'Pictures cannot go to Antigravity from the hub.' }
@@ -1110,7 +1093,7 @@ function Start-AntigravityTurn($turn) {
     [IO.File]::WriteAllText($rules, '{"permissions":{"allow":["mcp(gen1/*)"],"deny":["command(*)","write_file(*)"]}}', $Utf8)
     $given = @('--input-format', 'stream-json', '--output-format', 'stream-json', '--settings', $rules)
     $text = $turn.Text
-    if ($turn.Chat) { $null = Get-AntigravityFile $turn.Chat; $given += '--conversation'; $given += $turn.Chat } else { $turn.Title = One-Line $text 60; $text = "($Manner)`n`n$text" }
+    if ($turn.Chat) { $null = Get-OwnFile 'antigravity' $turn.Chat; $given += '--conversation'; $given += $turn.Chat } else { $turn.Title = One-Line $text 60; $text = "($Manner)`n`n$text" }
     if ($text.StartsWith('/')) { $text = " $text" }
     if ($turn.Want) {
         $slug = $turn.Want
@@ -1157,7 +1140,7 @@ function Step-AntigravityTurn($turn) {
         }
     }
     if ($turn.Pipe.Ended -and $turn.State -eq 'working') { $turn.State = 'failed'; if (-not $turn.Wrong) { try { $turn.Wrong = One-Line $turn.Pipe.Trouble.Result 300 } catch { }; if (-not $turn.Wrong) { $turn.Wrong = 'Antigravity closed by itself.' } } }
-    if ($turn.State -eq 'done' -and $turn.Chat) { try { [IO.File]::AppendAllText((Get-AntigravityFile $turn.Chat), (To-Json @{ r = 'you'; t = $turn.Text }) + "`n" + (To-Json @{ r = 'ai'; t = $turn.Answer; m = $turn.Model }) + "`n", $Utf8) } catch { } }
+    if ($turn.State -ne 'working') { Save-Own $turn }
 }
 
 # ---- Answers for the hub
