@@ -1197,7 +1197,7 @@ function Read-Usage($app, $text) {
         $name = $match.Groups[1].Value
         @{ name = $(if ($name -match 'session') { '5 hours' } elseif ($name -match 'week \(all') { 'This week' } elseif ($name -match 'week \((.+)\)') { "This week, $($Matches[1])" } else { $name }); used = [double]::Parse($match.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture); resets = 0; when = (One-Line $match.Groups[3].Value 60) }
     })
-    if (-not $limits.Count) { throw "Claude Code gave no plan limits. $(One-Line ($words -replace '[*#`]', '') 140)" }
+    if (-not $limits.Count) { throw 'Claude Code shows no plan limits. Sign in with your Claude subscription: open a terminal, run claude and type /login.' }
     return @{ limits = $limits; plan = '' }
 }
 function Step-Usage {
