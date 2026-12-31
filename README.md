@@ -26,7 +26,7 @@ Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/josediaz765
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\gen1-setup.ps1" -Apps grok,antigravity
 ```
 
-If you are not signed in, a window opens where you do that in your browser. After that, the model button beside Send in the hub's chat picks their model and reasoning.
+If you are not signed in, a window opens where you do that in your browser. Grok uses your Cursor account. If its page says "Sign-in failed", sign in at [cursor.com](https://cursor.com) in that browser first, then run `grok login` again. After that, the model button beside Send in the hub's chat picks their model and reasoning. Messages count towards your own plan with that app, and the hub lists the Grok and Antigravity chats that were started in the hub.
 
 ## What setup does
 

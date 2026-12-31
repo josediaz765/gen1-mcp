@@ -33,7 +33,7 @@ Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/josediaz765
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\gen1-setup.ps1" -Apps grok,antigravity
 ```
 
-- **grok** is Grok Build, the agent of Cursor. This gets the newest `grok` from `x.ai`, also when an older one is there. "Cursor" means the same thing here.
+- **grok** is Grok Build, the agent of Cursor. This gets the newest `grok` from `x.ai`, also when an older one is there. "Cursor" means the same thing here. The person signs in with their **Cursor account**, and gets the models of that account.
 - **antigravity** gets `agy` from `antigravity.google` when it is missing. It normally shares the sign-in of the Antigravity app.
 
 It is done when it prints `ready` for each. If it says that a window opened, tell the person to sign in there and wait for them. They sign in themselves: never ask for a password, a code or a key, and do not type one in.
@@ -52,6 +52,7 @@ Messages from the hub are limited to reading and to the hub's own tools. They ca
 - **No hub is running**: the person has to be in a Roblox game with the Gen1 hub loaded. The install itself is fine.
 - **Windows or another antivirus blocks a step**: stop and tell the person what it said. Do not switch protection off or work around it.
 - **A tool is refused**: the person decides in the hub, under AI settings, Connect, which tools you may use. Do not look for a way around it.
+- **Grok's sign-in page says "Sign-in failed"**: that comes from Cursor's website. The person signs in at cursor.com in the same browser first, then runs `grok login` again.
 - **Grok or Antigravity stays "not signed in"**: run `grok login` or `agy login` in a normal PowerShell window, where the person can finish it in their browser.
 - **"not running" from `gen1-helper`**: use `start_helper`. "switched off": use `set_switch`.
 - **YouTube limits the network**: do not retry and do not try to get around it. The video is queued. If the person has the file already, use `import_file`.
